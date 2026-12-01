@@ -17,7 +17,8 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from mtx.arena import load_arena  # noqa: E402
 from mtx.data import Tokens, training_rows  # noqa: E402
-from mtx.model import add_lora, kernel_report, load_base, lora_coverage, modeling, summary_loss  # noqa: E402
+from mtx.model import (add_lora, kernel_report, load_base, lora_coverage, modeling, summary_loss,  # noqa: E402
+                       use_fused_mamba)
 from mtx.paths import BASE_MODEL_DIR, RUNS, TRAIN_FILE  # noqa: E402
 
 
@@ -56,11 +57,13 @@ def main() -> int:
         fix_zero = last_hidden()
         lora_b.normal_(0, 0.5)
         fix_set = last_hidden()
-        m.mamba2_split_conv1d_scan_combined = m._mtx_stock_fused  # transformers' stock fused path
+        use_fused_mamba(False)  # transformers' own forward ...
+        m.mamba2_split_conv1d_scan_combined = m._mtx_stock_fused  # ... with its stock fused call
         stock_set = last_hidden()
         lora_b.zero_()
         stock_zero = last_hidden()
         m.mamba2_split_conv1d_scan_combined = patched
+        use_fused_mamba(True)  # back to the LoRA-safe fused path
     results["out_proj_lora_changes_output_with_fix"] = bool((fix_set - fix_zero).abs().max() > 1e-3)
     results["out_proj_lora_changes_output_stock_fused"] = bool((stock_set - stock_zero).abs().max() > 1e-3)
 

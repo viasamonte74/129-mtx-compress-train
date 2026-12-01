@@ -41,8 +41,16 @@ position encoding. The Mamba mixers hold 29% of the weights and everything the m
 * **Loss on the summary only, logits only where needed.** `lm_head` runs on the ~3k positions that
   predict summary tokens, not on 122k session positions (~49 GB of logits in fp32). Verified equal to
   the standard masked loss.
-* **Full-length training.** One session per micro-batch, gradient checkpointing; the longest row
-  (124,732 tokens) takes 33 s forward and backward at 70 GB peak. No packing: the median row is ~30k
+* **Full-length training.** One session per micro-batch; the longest row (124,732 tokens) fits.
+* **Speed (1.63x measured, `tests/bench_speed.py` on 11 real rows; the GPU is power-capped at
+  300 W, so time is proportional to work).** (1) The fused `mamba_ssm` kernel, called without its
+  out_proj so `out_proj` and its LoRA run as a module: 1.09x and less memory. (2) bf16 autocast for
+  the adapter matmuls; PEFT otherwise casts every adapted layer's input to fp32: a further 1.35x.
+  (3) Adaptive gradient checkpointing: memory per token is calibrated on the model at start-up
+  (~370 KB checkpointed, ~100 KB per layer left uncheckpointed) and each row skips recomputation
+  in as many layers as fit `memory_budget_gb`; an out-of-memory step is retried with a smaller
+  budget, then with full checkpointing. Loss on the same row: 0.981 / 0.985 / 0.983 (A / fused /
+  fused+bf16); out_proj adapter gradient, fused vs module path: cosine 0.998. No packing: the median row is ~30k
   tokens, so a row already fills a micro-batch, and packing a Mamba model needs sequence boundaries
   in the scan to avoid leaking state between rows. Length curriculum `long_last`: sessions over 32k
   tokens form the final phase.
@@ -69,6 +77,7 @@ vLLM 0.32.0, the arena's engine, is untouched): `peft 0.22.0`, `trl 1.19.0`, `da
 ```
 python scripts/check_env.py           # packages, kernels, models, data, probe, GPU, token-id parity with vLLM
 python tests/test_model.py            # out_proj fix, loss equality, gradients on all modules, longest row
+python tests/bench_speed.py           # speed of each training option on real rows, with equality checks
 bash scripts/smoke_test.sh            # every stage end to end on a few rows (~20 min), then cleans up
 ```
 
@@ -83,7 +92,8 @@ bash scripts/smoke_test.sh            # every stage end to end on a few rows (~2
 | Summary-only loss vs standard masked loss | 1.003944 vs 1.003944 |
 | Gradients | reach all 8 module kinds in all 40 layers |
 | Longest row, 124,732 tokens, forward + backward | 33 s, 69.6 GB peak |
-| SFT throughput, rows of ~25-30k tokens | ~4,500 tokens/s, ~22 GB peak |
+| SFT throughput, first version (module path, fp32 adapter inputs, full checkpointing) | ~4,450 tokens/s |
+| SFT throughput, fused Mamba + bf16 adapters + adaptive checkpointing | 6,750-7,700 tokens/s on 30-63k-token steps, 70-72 GB peak |
 | Export: validator repo checks, index, format, provenance | pass; fingerprint similarity 1.0 |
 | Export merge | 466/466 tensors exactly `round_bf16(W + scale * B @ A)` or the base's |
 | Evaluation through the validators' engine and client | works; smoke model first token p95 1.0 s (short) / 3.1 s (long), 5.6 ms per token on this GPU |
@@ -107,7 +117,7 @@ and check `nvidia-smi`) first.
 # It is merged from the audited part files in /workspace/dataset/parts; after adding or fixing a part:
 python scripts/merge_dataset.py                    # writes train.jsonl and train.manifest.json
 
-# Stage A: SFT on train.jsonl, ~13 h per epoch here
+# Stage A: SFT on train.jsonl, 1 epoch, ~9.5 h here
 python scripts/train_sft.py configs/sft.yaml                      # or: pm2 start ecosystem.config.js --only mtx-sft
 python scripts/export.py --stage runs/sft-a/final --out mt_slm_sft-a
 python scripts/evaluate.py --model exports/mt_slm_sft-a --split val --limit 200

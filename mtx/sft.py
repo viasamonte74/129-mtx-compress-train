@@ -23,7 +23,7 @@ import yaml
 
 from .arena import load_arena
 from .data import Encoded, Tokens, family_holdout, training_rows
-from .model import add_lora, kernel_report, load_base, lora_coverage, summary_loss
+from .model import CheckpointPlan, add_lora, kernel_report, load_base, lora_coverage, summary_loss
 from .paths import BASE_MODEL_DIR, RUNS
 
 
@@ -107,12 +107,12 @@ def _restore(ckpt: Path, model, opt) -> tuple[int, int]:
 
 
 @torch.no_grad()
-def validation_loss(model, held: list[Encoded], device) -> float:
+def validation_loss(model, held: list[Encoded], device, bf16_lora: bool = False) -> float:
     model.eval()
     total, count = 0.0, 0
     for e in held:
         loss, n = summary_loss(model, torch.as_tensor(e.prompt, device=device, dtype=torch.long),
-                               torch.as_tensor(e.target, device=device, dtype=torch.long))
+                               torch.as_tensor(e.target, device=device, dtype=torch.long), bf16_lora=bf16_lora)
         total, count = total + float(loss), count + n
     model.train()
     return total / max(1, count)
@@ -152,15 +152,28 @@ def train(cfg: dict[str, Any], *, resume: bool = False, max_steps: int | None = 
          f"tokens per row median {lens[len(lens) // 2]}, max {lens[-1]} | target tokens "
          f"{sum(len(e.target) for e in encoded)} | held-out rows {len(held)} of {len(held_all)}")
 
-    model = load_base(str(cfg.get("base_model", BASE_MODEL_DIR)))
+    model = load_base(str(cfg.get("base_model", BASE_MODEL_DIR)), fused_mamba=bool(t.get("fused_mamba", True)))
     model = add_lora(model, r=int(lc["r"]), alpha=int(lc["alpha"]), dropout=float(lc.get("dropout", 0.0)),
                      train_dt_bias=bool(lc.get("train_dt_bias", False)))
+    bf16_lora = bool(t.get("bf16_lora", True))
     coverage = lora_coverage(model)
-    _log(f"kernels {kernel_report()}")
+    _log(f"kernels {kernel_report()} | bf16 LoRA math {bf16_lora}")
     _log(f"trainable {coverage['trainable']:,} of {coverage['total']:,} ({coverage['share']:.2%}) "
          f"in {coverage['layers_reached']} layers: {coverage['by_module']}")
     (run / "coverage.json").write_text(json.dumps({"kernels": kernel_report(), **coverage}, indent=1))
     device = next(model.parameters()).device
+    as_ids = lambda a: torch.as_tensor(a, device=device, dtype=torch.long)  # noqa: E731
+    plan = None
+    if t.get("checkpointing", "adaptive") == "adaptive":
+        plan = CheckpointPlan(model, float(t.get("memory_budget_gb", 80)))
+        probe = min(encoded, key=lambda e: e.length)
+
+        def probe_step(n: int) -> None:
+            loss, count = summary_loss(model, as_ids(probe.prompt[: n - 64]), as_ids(probe.target[:64]),
+                                       bf16_lora=bf16_lora)
+            (loss / count).backward()
+
+        _log(f"adaptive checkpointing: {plan.calibrate(probe_step)}")
     params = [p for p in model.parameters() if p.requires_grad]
     opt = torch.optim.AdamW(params, lr=float(t["lr"]), betas=(0.9, 0.999), eps=1e-8,
                             weight_decay=float(t.get("weight_decay", 0.0)), fused=True)
@@ -174,6 +187,12 @@ def train(cfg: dict[str, Any], *, resume: bool = False, max_steps: int | None = 
     model.train()
     metrics = (run / "metrics.jsonl").open("a", encoding="utf-8")
     skipped: list[str] = []
+
+    def row_loss(e: Encoded, n_target: int) -> float:
+        loss, _ = summary_loss(model, as_ids(e.prompt), as_ids(e.target), bf16_lora=bf16_lora)
+        (loss / n_target).backward()
+        return float(loss.detach())
+
     while step < total_steps and position < len(order):
         batch = order[position: position + accum]
         position += len(batch)
@@ -182,23 +201,33 @@ def train(cfg: dict[str, Any], *, resume: bool = False, max_steps: int | None = 
             group["lr"] = lr
         n_target = sum(len(encoded[s.index].target) for s in batch)
         started = time.time()
-        torch.cuda.reset_peak_memory_stats()
-        loss_sum, failed = 0.0, None
-        for s in batch:
-            e = encoded[s.index]
-            try:
-                loss, _ = summary_loss(model, torch.as_tensor(e.prompt, device=device, dtype=torch.long),
-                                       torch.as_tensor(e.target, device=device, dtype=torch.long))
-                (loss / n_target).backward()
-                loss_sum += float(loss.detach())
-            except torch.OutOfMemoryError:
-                failed = e.item_id
+        # Attempt 0 uses the memory plan, 1 a 10% smaller budget, 2 full checkpointing; a step
+        # never runs on a partial accumulation.
+        for attempt in range(3):
+            torch.cuda.reset_peak_memory_stats()
+            loss_sum, failed, free = 0.0, None, []
+            for s in batch:
+                e = encoded[s.index]
+                if plan:
+                    free.append(plan.apply(e.length) if attempt < 2 else (plan.set_free(0) or 0))
+                try:
+                    loss_sum += row_loss(e, n_target)
+                except torch.OutOfMemoryError:
+                    failed = e.item_id
+                    break
+            if not failed:
                 break
-        if failed:  # never step on a partial accumulation
             opt.zero_grad(set_to_none=True)
             torch.cuda.empty_cache()
+            if plan and attempt == 0:
+                plan.budget *= 0.9
+            _log(f"step {step}: out of memory on {failed} (attempt {attempt + 1}); "
+                 + ("retrying" if attempt < 2 and plan else "giving up on this step"))
+            if not plan:
+                break
+        if failed:
             skipped.append(failed)
-            _log(f"step {step}: out of memory on {failed}; skipped this step's {len(batch)} rows")
+            _log(f"step {step}: skipped this step's {len(batch)} rows")
             continue
         grad_norm = float(torch.nn.utils.clip_grad_norm_(params, float(t.get("max_grad_norm", 1.0))))
         opt.step()
@@ -211,8 +240,10 @@ def train(cfg: dict[str, Any], *, resume: bool = False, max_steps: int | None = 
                "rows": len(batch), "tokens": tokens_in, "target_tokens": n_target,
                "max_len": max(encoded[s.index].length for s in batch), "seconds": round(took, 1),
                "tokens_per_s": round(tokens_in / took), "peak_gb": round(torch.cuda.max_memory_allocated() / 1e9, 1)}
+        if plan:
+            rec["free_layers"] = round(sum(free) / len(free), 1)
         if held and (step % int(t.get("eval_every", 100)) == 0 or step == total_steps):
-            rec["val_loss"] = round(validation_loss(model, held, device), 5)
+            rec["val_loss"] = round(validation_loss(model, held, device, bf16_lora), 5)
         metrics.write(json.dumps(rec) + "\n")
         metrics.flush()
         _log(" ".join(f"{k} {v}" for k, v in rec.items()))

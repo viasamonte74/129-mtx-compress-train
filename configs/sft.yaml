@@ -16,7 +16,12 @@ lora:                              # all linear projections, Mamba in/out includ
   train_dt_bias: false             # also train the Mamba step bias (exported with the merge)
 
 train:
-  epochs: 2
+  epochs: 1                        # ~9.5 h here; compare checkpoints with scripts/evaluate.py, then decide on more
+  # Speed (tests/bench_speed.py, 11 real rows): 3,988 -> 6,505 tokens/s (1.63x), same loss.
+  fused_mamba: true                # fused mamba_ssm kernel, out_proj LoRA kept as a module: 1.09x, less memory
+  bf16_lora: true                  # bf16 autocast for the adapter matmuls (adapters stay fp32): 1.35x more
+  checkpointing: adaptive          # adaptive: per row, skip recomputing as many layers as fit; full: all layers
+  memory_budget_gb: 80             # leaves room for the probe model (6.4 GB) on this 96 GB card
   curriculum: long_last            # long_last: sessions over short_max_tokens form the final phase; mixed: shuffle
   short_max_tokens: 32768
   grad_accum: 8                    # rows per optimizer step
@@ -26,8 +31,8 @@ train:
   min_lr_frac: 0.1
   weight_decay: 0.0
   max_grad_norm: 1.0
-  val_rows: 48
-  eval_every: 50
+  val_rows: 24
+  eval_every: 100
   save_every: 100
-  keep_checkpoints: 3
+  keep_checkpoints: 4              # the last 400 steps, to pick the best by held-out clean recall
   seed: 508
