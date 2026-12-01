@@ -1,0 +1,43 @@
+# Stage C: GSPO on the arena's own reward, starting from the merged Stage A/B export.
+run_name: grpo-a
+policy: /workspace/mtx-train-model/exports/mt_slm_sft-a   # the export to improve (merged bf16);
+                                                          # export the result with --merge-onto this folder
+probe_url: http://127.0.0.1:18100/v1
+resume: false
+
+data:
+  max_prompt_tokens: 65536        # raise to 122880 for a final long-context phase
+  rows: null                      # null: every unused labelled row under the length limit
+  exclude_files: [data/rft-round1.jsonl]   # rows Stage B already trained on
+
+lora:
+  r: 32                            # RL needs little capacity; a fresh adapter on the merged policy
+  alpha: 32
+  dropout: 0.0
+
+reward:
+  w_recall: 0.7
+  w_cont: 0.3
+  margin_share: 0.9                # outputs above 90% of the budget earn up to half less
+
+train:
+  max_steps: 400
+  num_generations: 8               # completions per prompt (one GSPO group)
+  prompts_per_step: 1              # groups per optimizer step; >1 pads prompts of different lengths
+  lr: 1.0e-5
+  schedule: constant_with_warmup
+  warmup_steps: 5
+  temperature: 1.0
+  top_p: 1.0
+  loss_type: dapo
+  epsilon: 3.0e-4                  # GSPO clip range on the sequence-level ratio
+  epsilon_high: 4.0e-4
+  scale_rewards: group
+  is_mode: token_truncate          # vLLM-vs-trainer correction per token (TIS); TRL's sequence modes
+  is_clip_max: 2.0                 # multiply ratios over 1-3k tokens and blow up on long summaries
+  vllm_gpu_share: 0.3
+  vllm_sleep: true
+  max_grad_norm: 1.0
+  save_every: 25
+  keep_checkpoints: 3
+  seed: 508

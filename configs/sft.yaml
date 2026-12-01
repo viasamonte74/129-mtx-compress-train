@@ -1,0 +1,33 @@
+# Stage A: supervised fine-tuning on the audited teacher summaries in /workspace/dataset.
+run_name: sft-a
+base_model: /workspace/models/granite-4.0-h-micro   # ibm-granite/granite-4.0-h-micro at d5f01a3e
+
+data:
+  train_file: /workspace/dataset/train.jsonl   # the merged, audited training rows (scripts/merge_dataset.py)
+  extra_files: []                  # empty for Stage A; Stage B retraining adds data/rft-round1.jsonl
+  min_score: 0.75                  # every audited row; 0.80 drops ~4%, compare both
+  max_input_tokens: 122880
+  holdout_families: 0.02           # whole families held out for a teacher-forced validation loss
+
+lora:                              # all linear projections, Mamba in/out included (see README)
+  r: 64
+  alpha: 64
+  dropout: 0.0
+  train_dt_bias: false             # also train the Mamba step bias (exported with the merge)
+
+train:
+  epochs: 2
+  curriculum: long_last            # long_last: sessions over short_max_tokens form the final phase; mixed: shuffle
+  short_max_tokens: 32768
+  grad_accum: 8                    # rows per optimizer step
+  lr: 2.0e-4                       # about 10x a full fine-tuning rate, as LoRA on every layer needs
+  schedule: cosine                 # cosine or wsd
+  warmup_frac: 0.03
+  min_lr_frac: 0.1
+  weight_decay: 0.0
+  max_grad_norm: 1.0
+  val_rows: 48
+  eval_every: 50
+  save_every: 100
+  keep_checkpoints: 3
+  seed: 508
